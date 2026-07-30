@@ -1,0 +1,8 @@
+# артефакты сборки
+ApacheTray.exe
+makeicon.exe
+app.ico
+*.o
+
+# личное / не для репозитория
+InBox/
