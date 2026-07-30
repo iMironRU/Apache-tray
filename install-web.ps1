@@ -1,4 +1,4 @@
-﻿# Apache Tray — веб-установщик «в одну команду».
+# Apache Tray — веб-установщик «в одну команду».
 #
 #   irm https://raw.githubusercontent.com/iMironRU/Apache-tray/main/install-web.ps1 | iex
 #
@@ -23,6 +23,11 @@ if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Требуются права администратора — перезапуск через UAC..."
     $tmp = Join-Path $env:TEMP 'ApacheTray-install.ps1'
     Invoke-WebRequest $SelfUrl -OutFile $tmp -UseBasicParsing
+    # Сам файл в репозитории без BOM (иначе irm|iex спотыкается о BOM в первой
+    # строке). Но при запуске через -File Windows PowerShell без BOM читает
+    # кириллицу в 1251 и падает, поэтому временную копию пересохраняем с BOM.
+    $selfText = [System.IO.File]::ReadAllText($tmp, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText($tmp, $selfText, (New-Object System.Text.UTF8Encoding($true)))
     Start-Process powershell.exe -Verb RunAs -ArgumentList `
         @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $tmp))
     return
