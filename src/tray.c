@@ -393,11 +393,32 @@ static void position_popup(void) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     int w = S(M_W);
     int hgt = popup_height();
-    if (hgt > wa.bottom - wa.top - 16)
-        hgt = wa.bottom - wa.top - 16;
+    int maxH = wa.bottom - wa.top - S(16);
+    if (hgt > maxH) hgt = maxH;
 
-    int x = wa.right - w - S(8);
-    int y = wa.bottom - hgt - S(8);
+    int gap = S(8);
+
+    /* Панель задач (а с ней и трей) может быть у любого края экрана.
+       Узнаём её край и открываем панель рядом с треем, а не всегда внизу. */
+    APPBARDATA abd;
+    ZeroMemory(&abd, sizeof(abd));
+    abd.cbSize = sizeof(abd);
+    UINT edge = ABE_BOTTOM;
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd))
+        edge = abd.uEdge;
+
+    int x, y;
+    switch (edge) {
+        case ABE_TOP:                                        /* трей сверху справа */
+            x = wa.right - w - gap;  y = wa.top + gap;               break;
+        case ABE_LEFT:                                       /* трей снизу слева   */
+            x = wa.left + gap;       y = wa.bottom - hgt - gap;      break;
+        case ABE_RIGHT:                                      /* трей снизу справа  */
+            x = wa.right - w - gap;  y = wa.bottom - hgt - gap;      break;
+        case ABE_BOTTOM:                                     /* трей снизу справа  */
+        default:
+            x = wa.right - w - gap;  y = wa.bottom - hgt - gap;      break;
+    }
     SetWindowPos(g_hPopup, HWND_TOPMOST, x, y, w, hgt, SWP_NOACTIVATE);
 }
 
