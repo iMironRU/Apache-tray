@@ -18,18 +18,24 @@
 #include "apache.h"
 #include "autostart.h"
 #include "feather.h"
+#include "update.h"
+#include "version.h"
 
 /* ----------------------------- константы ----------------------------- */
 
 #define WM_TRAYICON        (WM_APP + 1)
 #define WM_ACTION_DONE      (WM_APP + 2)
+#define WM_UPD_RESULT       (WM_APP + 3)   /* wParam: 1 есть обновление; lParam: 1 ручная проверка */
 
 #define ID_TRAY             1
 #define TIMER_REFRESH       100
+#define TIMER_UPDATE        101
 
 #define IDM_REFRESH         2001
 #define IDM_AUTOSTART       2002
 #define IDM_EXIT            2003
+#define IDM_UPDATE          2004
+#define IDM_CHECKUPD        2005
 
 /* действия над отдельным инстансом */
 enum { ACT_NONE = 0, ACT_START, ACT_STOP, ACT_RESTART, ACT_CONF, ACT_LOGS, ACT_WEB,
@@ -74,6 +80,10 @@ static int     g_hotHover = -1;
 static volatile LONG g_busy = 0;
 static int  g_pendingInst;
 static int  g_pendingAct;
+
+/* обновления с GitHub */
+static wchar_t      g_latestVer[32] = L"";   /* версия последнего релиза, если новее */
+static volatile LONG g_updChecking = 0;
 
 static int S(int v) { return (int)(v * g_scale + 0.5); }
 
@@ -193,6 +203,46 @@ static void run_action(int instIdx, int act) {
     HANDLE t = CreateThread(NULL, 0, action_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);
     else { g_busy = 0; }
+}
+
+/* --------------------------- проверка обновлений --------------------- */
+
+static DWORD WINAPI update_thread(LPVOID param) {
+    int manual = (int)(INT_PTR)param;
+    wchar_t latest[32];
+    int available = 0;
+    if (update_fetch_latest(latest, 32) &&
+        update_version_cmp(latest, APP_VERSION) > 0) {
+        lstrcpynW(g_latestVer, latest, 32);
+        available = 1;
+    }
+    PostMessageW(g_hMain, WM_UPD_RESULT, (WPARAM)available, (LPARAM)manual);
+    InterlockedExchange(&g_updChecking, 0);
+    return 0;
+}
+
+/* manual=1 — ручная проверка (покажем «актуально», если нет обновления) */
+static void update_check_async(int manual) {
+    if (InterlockedCompareExchange(&g_updChecking, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, update_thread, (LPVOID)(INT_PTR)manual, 0, NULL);
+    if (t) CloseHandle(t);
+    else InterlockedExchange(&g_updChecking, 0);
+}
+
+/* Спросить согласие и запустить обновление; при согласии приложение выходит. */
+static void update_prompt_and_run(void) {
+    if (!g_latestVer[0]) return;
+    wchar_t msg[256];
+    _snwprintf(msg, 256,
+               L"Доступна новая версия Apache Tray: %s (у вас %s).\n\n"
+               L"Обновить сейчас? Приложение ненадолго закроется и запустится заново.",
+               g_latestVer, APP_VERSION);
+    int r = MessageBoxW(NULL, msg, L"Обновление Apache Tray",
+                        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST);
+    if (r == IDYES) {
+        update_launch();
+        DestroyWindow(g_hMain);
+    }
 }
 
 /* --------------------------- разметка панели ------------------------- */
@@ -507,7 +557,17 @@ static void show_tray_menu(void) {
     POINT pt; GetCursorPos(&pt);
     HMENU m = CreatePopupMenu();
 
-    AppendMenuW(m, MF_STRING, IDM_REFRESH, L"Обновить");
+    AppendMenuW(m, MF_STRING, IDM_REFRESH, L"Обновить список");
+
+    /* пункт обновления приложения появляется, только когда релиз новее */
+    if (g_latestVer[0]) {
+        wchar_t item[64];
+        _snwprintf(item, 64, L"⬇ Обновить до v%s", g_latestVer);
+        AppendMenuW(m, MF_STRING, IDM_UPDATE, item);
+    }
+    AppendMenuW(m, MF_STRING, IDM_CHECKUPD, L"Проверить обновления");
+
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (autostart_is_enabled() ? MF_CHECKED : 0),
                 IDM_AUTOSTART, L"Автозапуск при входе");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
@@ -521,6 +581,12 @@ static void show_tray_menu(void) {
     switch (cmd) {
         case IDM_REFRESH:
             refresh_data(); update_tray();
+            break;
+        case IDM_UPDATE:
+            update_prompt_and_run();
+            break;
+        case IDM_CHECKUPD:
+            update_check_async(1);
             break;
         case IDM_AUTOSTART:
             if (autostart_is_enabled()) autostart_disable();
@@ -546,6 +612,9 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case WM_CONTEXTMENU:
                     show_tray_menu();
                     return 0;
+                case NIN_BALLOONUSERCLICK:   /* клик по уведомлению об обновлении */
+                    update_prompt_and_run();
+                    return 0;
             }
             return 0;
 
@@ -557,17 +626,41 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(g_hPopup, NULL, TRUE);
             return 0;
 
+        case WM_UPD_RESULT: {
+            int available = (int)wp;
+            int manual    = (int)lp;
+            if (available) {
+                /* всплывающее уведомление в трее */
+                NOTIFYICONDATAW n = g_nid;
+                n.uFlags      = NIF_INFO;
+                n.dwInfoFlags = NIIF_INFO;
+                lstrcpynW(n.szInfoTitle, L"Apache Tray — доступно обновление",
+                          sizeof(n.szInfoTitle)/sizeof(wchar_t));
+                _snwprintf(n.szInfo, sizeof(n.szInfo)/sizeof(wchar_t),
+                           L"Версия %s. Нажмите здесь или пункт меню «Обновить», чтобы обновиться.",
+                           g_latestVer);
+                Shell_NotifyIconW(NIM_MODIFY, &n);
+            } else if (manual) {
+                MessageBoxW(NULL, L"У вас установлена последняя версия.",
+                            L"Apache Tray", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+            }
+            return 0;
+        }
+
         case WM_TIMER:
             if (wp == TIMER_REFRESH && !g_busy) {
                 refresh_data();
                 update_tray();
                 if (IsWindowVisible(g_hPopup))
                     InvalidateRect(g_hPopup, NULL, FALSE);
+            } else if (wp == TIMER_UPDATE) {
+                update_check_async(0);
             }
             return 0;
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_REFRESH);
+            KillTimer(hwnd, TIMER_UPDATE);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             PostQuitMessage(0);
             return 0;
@@ -649,6 +742,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show) {
     update_tray();
 
     SetTimer(g_hMain, TIMER_REFRESH, 5000, NULL);
+
+    /* проверка обновлений: при старте и далее раз в 6 часов */
+    SetTimer(g_hMain, TIMER_UPDATE, 6 * 60 * 60 * 1000, NULL);
+    update_check_async(0);
 
     /* --show / --panel: открыть панель сразу (удобно для проверки) */
     if (cmd && (wcsstr(cmd, L"--show") || wcsstr(cmd, L"--panel")))
