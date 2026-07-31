@@ -5,6 +5,14 @@
 
 #define AP_MAX_INSTANCES 32
 #define AP_MAX_PORTS     16
+#define AP_MAX_PUBS      32
+
+/* Опубликованная база 1С (из default.vrd). */
+typedef struct {
+    wchar_t base[128];        /* виртуальный путь публикации, напр. /mybase   */
+    wchar_t target[MAX_PATH]; /* файловая база (путь) или "Srvr\Ref" серверной */
+    BOOL    isFile;           /* TRUE — файловая, FALSE — серверная            */
+} Pub1c;
 
 typedef enum {
     AP_STOPPED = 0,
@@ -34,6 +42,9 @@ typedef struct {
     BOOL      has1c;                   /* подключён ли модуль веб-сервера 1С               */
     wchar_t   mod1cName[64];           /* имя dll модуля 1С, напр. wsap24.dll              */
     wchar_t   ver1c[64];               /* версия 1С, напр. 8.3.24.1548                     */
+
+    Pub1c     pubs[AP_MAX_PUBS];       /* опубликованные базы 1С */
+    int       pubCount;
 } ApInstance;
 
 /* Найти все инстансы Apache (сначала службы, потом отдельные процессы).
@@ -54,5 +65,8 @@ void ap_open_conf(const ApInstance *inst);
 void ap_open_logs(const ApInstance *inst);
 void ap_open_browser(const ApInstance *inst);
 void ap_open_services(const ApInstance *inst);
+
+/* Открыть опубликованную базу 1С в браузере (http://localhost:порт/base). */
+void ap_open_publication(const ApInstance *inst, int pubIndex);
 
 #endif /* APACHE_TRAY_APACHE_H */

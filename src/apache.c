@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <ctype.h>
 
 /* ------------------------------------------------------------------ */
 /*  Небольшие помощники для строк                                     */
@@ -297,10 +298,174 @@ static void detect_1c_module(ApInstance *inst) {
     free(buf);
 }
 
-/* Дозаполнить сведения, требующие чтения файлов (разрядность, модуль 1С). */
+/* ------------------------------------------------------------------ */
+/*  Опубликованные базы 1С (default.vrd, на который ссылается conf)    */
+/* ------------------------------------------------------------------ */
+
+/* Прочитать файл целиком в malloc-буфер (с завершающим нулём). */
+static char *read_file_all(const wchar_t *path, DWORD *outLen) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD size = GetFileSize(h, NULL);
+    if (size == INVALID_FILE_SIZE || size == 0 || size > 8 * 1024 * 1024) {
+        CloseHandle(h); return NULL;
+    }
+    char *buf = (char *)malloc(size + 1);
+    if (!buf) { CloseHandle(h); return NULL; }
+    DWORD rd = 0;
+    ReadFile(h, buf, size, &rd, NULL);
+    buf[rd] = 0;
+    CloseHandle(h);
+    if (outLen) *outLen = rd;
+    return buf;
+}
+
+/* Регистронезависимый strstr. */
+static const char *stristr_a(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    for (; *hay; ++hay)
+        if (_strnicmp(hay, needle, nl) == 0) return hay;
+    return NULL;
+}
+
+/* Найти значение XML-атрибута name="..." (или '...'). Возвращает указатель на
+   начало значения и его длину через outLen; NULL если нет. */
+static const char *find_attr(const char *xml, const char *name, int *outLen) {
+    size_t nl = strlen(name);
+    const char *p = xml;
+    while ((p = strstr(p, name)) != NULL) {
+        const char *q = p + nl;
+        /* перед именем — не буква/цифра/подчёркивание (чтобы ib не ловил «attrib») */
+        if (p != xml && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) { p = q; continue; }
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != '=') { p = q; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        char quote = *q;
+        if (quote != '"' && quote != '\'') { p = q; continue; }
+        q++;
+        const char *start = q;
+        while (*q && *q != quote) q++;
+        *outLen = (int)(q - start);
+        return start;
+    }
+    return NULL;
+}
+
+/* Заменить &quot; на " на месте. */
+static void unescape_quot(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (strncmp(r, "&quot;", 6) == 0) { *w++ = '"'; r += 6; }
+        else                                *w++ = *r++;
+    }
+    *w = 0;
+}
+
+/* Достать значение key="..." из строки подключения (key задаётся в нижнем
+   регистре, поиск по lib — копии в нижнем регистре, чтение из ib). */
+static BOOL kv_after(const char *ib, const char *lib, const char *keyLower,
+                     char *out, int outLen) {
+    const char *p = strstr(lib, keyLower);
+    if (!p) return FALSE;
+    const char *v = ib + (p - lib) + strlen(keyLower);
+    while (*v == ' ' || *v == '"' || *v == '=') v++;
+    int i = 0;
+    while (*v && *v != '"' && *v != ';' && i < outLen - 1) out[i++] = *v++;
+    out[i] = 0;
+    return i > 0;
+}
+
+/* Разобрать строку ib=... в целевую базу. */
+static void parse_ib(const char *ibRaw, Pub1c *pub) {
+    char ib[1024];
+    lstrcpynA(ib, ibRaw, sizeof(ib));
+    unescape_quot(ib);
+
+    char lib[1024];
+    lstrcpynA(lib, ib, sizeof(lib));
+    _strlwr(lib);
+
+    char val[MAX_PATH];
+    if (strstr(lib, "file=")) {                       /* файловая база */
+        if (kv_after(ib, lib, "file=", val, sizeof(val))) {
+            MultiByteToWideChar(CP_UTF8, 0, val, -1, pub->target, MAX_PATH);
+            pub->isFile = TRUE;
+        }
+    } else {                                          /* серверная база */
+        char srvr[128] = "", ref[128] = "";
+        kv_after(ib, lib, "srvr=", srvr, sizeof(srvr));
+        kv_after(ib, lib, "ref=",  ref,  sizeof(ref));
+        char combined[300];
+        _snprintf(combined, sizeof(combined), "%s\\%s", srvr, ref);
+        MultiByteToWideChar(CP_UTF8, 0, combined, -1, pub->target, MAX_PATH);
+        pub->isFile = FALSE;
+    }
+}
+
+/* Прочитать default.vrd и заполнить одну публикацию. */
+static BOOL read_vrd(const wchar_t *path, Pub1c *pub) {
+    char *xml = read_file_all(path, NULL);
+    if (!xml) return FALSE;
+
+    int bl = 0, il = 0;
+    const char *b  = find_attr(xml, "base", &bl);
+    const char *ib = find_attr(xml, "ib",   &il);
+
+    if (b && bl > 0 && bl < 127) {
+        char tmp[128];
+        memcpy(tmp, b, bl); tmp[bl] = 0;
+        MultiByteToWideChar(CP_UTF8, 0, tmp, -1, pub->base, 128);
+    }
+    if (ib && il > 0) {
+        char tmp[1024];
+        int n = il < 1023 ? il : 1023;
+        memcpy(tmp, ib, n); tmp[n] = 0;
+        parse_ib(tmp, pub);
+    }
+    free(xml);
+    return pub->base[0] || pub->target[0];
+}
+
+/* Найти в httpd.conf все ManagedApplicationDescriptor и прочитать их vrd. */
+static void detect_publications(ApInstance *inst) {
+    inst->pubCount = 0;
+    char *conf = read_file_all(inst->confPath, NULL);
+    if (!conf) return;
+
+    const char *p = conf;
+    const char *marker = "ManagedApplicationDescriptor";
+    size_t ml = strlen(marker);
+
+    while ((p = stristr_a(p, marker)) != NULL && inst->pubCount < AP_MAX_PUBS) {
+        p += ml;
+        while (*p == ' ' || *p == '\t') p++;
+
+        char vrd[MAX_PATH]; int i = 0; char q = 0;
+        if (*p == '"' || *p == '\'') { q = *p; p++; }
+        while (*p && (q ? *p != q : (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'))
+               && i < MAX_PATH - 1)
+            vrd[i++] = *p++;
+        vrd[i] = 0;
+        if (!i) continue;
+
+        wchar_t wvrd[MAX_PATH], resolved[MAX_PATH];
+        MultiByteToWideChar(CP_UTF8, 0, vrd, -1, wvrd, MAX_PATH);
+        resolve_conf_path(inst, wvrd, resolved, MAX_PATH);
+
+        Pub1c *pub = &inst->pubs[inst->pubCount];
+        memset(pub, 0, sizeof(*pub));
+        if (read_vrd(resolved, pub)) inst->pubCount++;
+    }
+    free(conf);
+}
+
+/* Дозаполнить сведения, требующие чтения файлов (разрядность, модуль/базы 1С). */
 static void fill_details(ApInstance *inst) {
     inst->bits = detect_bitness(inst->exePath);
     detect_1c_module(inst);
+    detect_publications(inst);
 }
 
 /* ------------------------------------------------------------------ */
@@ -747,6 +912,19 @@ void ap_open_browser(const ApInstance *inst) {
     int port = inst->portCount ? inst->ports[0] : 80;
     wchar_t url[64];
     _snwprintf(url, 64, L"http://localhost:%d/", port);
+    ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+}
+
+void ap_open_publication(const ApInstance *inst, int idx) {
+    if (idx < 0 || idx >= inst->pubCount) return;
+    int port = inst->portCount ? inst->ports[0] : 80;
+    const wchar_t *base = inst->pubs[idx].base;
+
+    wchar_t url[320];
+    if (base[0] == L'/')
+        _snwprintf(url, 320, L"http://localhost:%d%s/", port, base);
+    else
+        _snwprintf(url, 320, L"http://localhost:%d/%s/", port, base);
     ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
 }
 

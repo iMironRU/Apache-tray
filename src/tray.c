@@ -39,7 +39,7 @@
 
 /* действия над отдельным инстансом */
 enum { ACT_NONE = 0, ACT_START, ACT_STOP, ACT_RESTART, ACT_CONF, ACT_LOGS, ACT_WEB,
-       ACT_SERVICES, ACT_REFRESH };
+       ACT_SERVICES, ACT_OPENBASE, ACT_REFRESH };
 
 /* ------------------------------ палитра ------------------------------ */
 
@@ -71,8 +71,8 @@ static HFONT g_fontName, g_fontBody, g_fontSmall;
 static double g_scale = 1.0;
 
 /* кликабельные области внутри панели */
-typedef struct { RECT r; int action; int inst; int hot; } HotRect;
-static HotRect g_hot[AP_MAX_INSTANCES * 6 + 4];
+typedef struct { RECT r; int action; int inst; int aux; int hot; } HotRect;
+static HotRect g_hot[AP_MAX_INSTANCES * (8 + AP_MAX_PUBS) + 4];
 static int     g_hotCount;
 static int     g_hotHover = -1;
 
@@ -254,23 +254,39 @@ static void update_prompt_and_run(void) {
 #define M_CARD     140
 #define M_GAP      10
 #define M_BTN_H    28
+#define M_PUBROW   18    /* высота строки одной опубликованной базы 1С */
 
 /* описание кнопки в карточке инстанса */
 typedef struct { const wchar_t *t; int act; int w; COLORREF acc; } CardBtn;
 
-static void add_hot(RECT r, int act, int inst) {
+static void add_hot(RECT r, int act, int inst, int aux) {
     if (g_hotCount < (int)(sizeof(g_hot)/sizeof(g_hot[0]))) {
         g_hot[g_hotCount].r      = r;
         g_hot[g_hotCount].action = act;
         g_hot[g_hotCount].inst   = inst;
+        g_hot[g_hotCount].aux    = aux;
         g_hot[g_hotCount].hot    = 0;
         g_hotCount++;
     }
 }
 
+/* Смещение ряда кнопок от верха карточки: путь занимает ~92px, ниже — список
+   баз 1С (по строке на базу), затем кнопки. */
+static int card_buttons_offset(const ApInstance *in) {
+    return S(94) + in->pubCount * S(M_PUBROW) + (in->pubCount ? S(6) : S(4));
+}
+
+static int card_height(const ApInstance *in) {
+    return card_buttons_offset(in) + S(M_BTN_H) + S(14);
+}
+
 static int popup_height(void) {
-    int rows = g_count > 0 ? g_count : 1;
-    return S(M_HEADER) + rows * (S(M_CARD) + S(M_GAP)) + S(M_PAD);
+    if (g_count == 0)
+        return S(M_HEADER) + S(M_CARD) + S(M_GAP) + S(M_PAD);
+    int y = S(M_HEADER);
+    for (int i = 0; i < g_count; ++i)
+        y += card_height(&g_list[i]) + S(M_GAP);
+    return y + S(M_PAD);
 }
 
 static void draw_button(HDC hdc, RECT r, const wchar_t *txt, BOOL hot, COLORREF accent) {
@@ -312,7 +328,7 @@ static void paint_popup(HDC hdc, RECT client) {
     RECT rb = { client.right - S(M_PAD) - S(84), S(9),
                 client.right - S(M_PAD),         S(9) + S(M_BTN_H) };
     draw_button(hdc, rb, L"Обновить", g_hotHover >= 0 && g_hot[g_hotHover].action == ACT_REFRESH, COL_ACCENT);
-    add_hot(rb, ACT_REFRESH, -1);
+    add_hot(rb, ACT_REFRESH, -1, 0);
 
     int y = S(M_HEADER);
 
@@ -329,7 +345,7 @@ static void paint_popup(HDC hdc, RECT client) {
 
     for (int i = 0; i < g_count; ++i) {
         ApInstance *in = &g_list[i];
-        RECT card = { S(M_PAD), y, client.right - S(M_PAD), y + S(M_CARD) };
+        RECT card = { S(M_PAD), y, client.right - S(M_PAD), y + card_height(in) };
 
         /* фон карточки + рамка */
         HBRUSH cb = CreateSolidBrush(COL_CARD);
@@ -404,8 +420,35 @@ static void paint_popup(HDC hdc, RECT client) {
         SetTextColor(hdc, COL_SUBTLE);
         DrawTextW(hdc, in->exePath, -1, &rp, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
 
+        /* список опубликованных баз 1С — каждая строка кликабельна (открыть в браузере) */
+        for (int b = 0; b < in->pubCount; ++b) {
+            Pub1c *pb = &in->pubs[b];
+            int ry = card.top + S(94) + b * S(M_PUBROW);
+            RECT row = { cx + S(2), ry, card.right - S(12), ry + S(M_PUBROW) };
+
+            int hotRow = (g_hotHover >= 0 && g_hot[g_hotHover].action == ACT_OPENBASE
+                          && g_hot[g_hotHover].inst == i && g_hot[g_hotHover].aux == b);
+            if (hotRow) {
+                HBRUSH hb = CreateSolidBrush(COL_BTN_HOT);
+                FillRect(hdc, &row, hb);
+                DeleteObject(hb);
+            }
+
+            wchar_t line[320];
+            _snwprintf(line, 320, L"▸ %s  —  %s%s",
+                       pb->base[0] ? pb->base : L"(без имени)",
+                       pb->isFile ? L"" : L"сервер: ",
+                       pb->target);
+            RECT rt = { row.left + S(10), ry, row.right, ry + S(M_PUBROW) };
+            SelectObject(hdc, g_fontSmall);
+            SetTextColor(hdc, hotRow ? COL_ACCENT : COL_TEXT);
+            DrawTextW(hdc, line, -1, &rt, DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+            add_hot(row, ACT_OPENBASE, i, b);
+        }
+
         /* ряд кнопок */
-        int by = card.top + S(98);
+        int by = card.top + card_buttons_offset(in);
         int bx = cx;
         BOOL running = (in->status == AP_RUNNING);
 
@@ -428,11 +471,11 @@ static void paint_popup(HDC hdc, RECT client) {
             if (g_hotHover >= 0 && g_hot[g_hotHover].action == btns[k].act
                 && g_hot[g_hotHover].inst == i) hotThis = 1;
             draw_button(hdc, r, btns[k].t, hotThis, btns[k].acc);
-            add_hot(r, btns[k].act, i);
+            add_hot(r, btns[k].act, i, 0);
             bx += S(btns[k].w) + S(6);
         }
 
-        y += S(M_CARD) + S(M_GAP);
+        y += card_height(in) + S(M_GAP);
     }
 }
 
@@ -533,6 +576,8 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int inst = g_hot[h].inst;
                 if (act == ACT_REFRESH) {
                     show_popup();
+                } else if (act == ACT_OPENBASE && inst >= 0) {
+                    ap_open_publication(&g_list[inst], g_hot[h].aux);
                 } else if (inst >= 0) {
                     run_action(inst, act);
                 }
